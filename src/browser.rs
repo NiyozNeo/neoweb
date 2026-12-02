@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
@@ -10,6 +11,7 @@ use winit::window::CursorIcon;
 
 use crate::handlers::TabClient;
 use crate::storage::{self, AppSettings, HistoryEntry, SearchEngine};
+use crate::updater::AutoUpdater;
 
 /// Unique identifier for a browser tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -242,6 +244,7 @@ pub struct BrowserManager {
     pub context_menu: Option<ContextMenuState>,
     pub adblock_enabled: Arc<AtomicBool>,
     pub blocked_ads_count: Arc<AtomicU64>,
+    pub updater: AutoUpdater,
     last_viewport_size: (u32, u32),
     last_split_size: (u32, u32),
     last_scale_factor: f32,
@@ -256,6 +259,10 @@ impl BrowserManager {
         let history = storage::load_history();
         let settings = storage::load_settings();
         let adblock_on = settings.adblock_enabled;
+        let updater = AutoUpdater::new();
+        if settings.auto_check_updates {
+            updater.check_for_updates(Some(Duration::from_secs(3)));
+        }
 
         Self {
             tabs: Vec::new(),
@@ -285,6 +292,7 @@ impl BrowserManager {
             context_menu: None,
             adblock_enabled: Arc::new(AtomicBool::new(adblock_on)),
             blocked_ads_count: Arc::new(AtomicU64::new(0)),
+            updater,
             last_viewport_size: (1280, 720),
             last_split_size: (640, 720),
             last_scale_factor: 1.0,
@@ -1290,8 +1298,16 @@ impl BrowserManager {
             storage::save_history(&self.history);
             self.history_dirty = false;
         }
+        if self.updater.take_dirty() {
+            result.needs_redraw = true;
+        }
 
         result
+    }
+
+    pub fn toggle_auto_check_updates(&mut self) {
+        self.settings.auto_check_updates = !self.settings.auto_check_updates;
+        storage::save_settings(&self.settings);
     }
 
     /// Persists session & history, closes all browsers, and releases all CEF references before `cef::shutdown()`.

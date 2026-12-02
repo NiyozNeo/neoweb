@@ -5,6 +5,7 @@ mod handlers;
 mod input;
 mod renderer;
 mod storage;
+mod updater;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -263,6 +264,20 @@ impl BrowserApp {
                     if self.manager.settings_open {
                         self.manager.history_open = false;
                     }
+                }
+                UiAction::CheckForUpdates => {
+                    self.manager.updater.check_for_updates(None);
+                }
+                UiAction::DownloadUpdate => {
+                    self.manager.updater.download_update();
+                }
+                UiAction::InstallUpdate => {
+                    if self.manager.updater.launch_installer() {
+                        event_loop.exit();
+                    }
+                }
+                UiAction::ToggleAutoCheckUpdates => {
+                    self.manager.toggle_auto_check_updates();
                 }
                 UiAction::ZoomReset => self.manager.zoom_reset(),
                 UiAction::Navigate(url) => self.manager.navigate_active(&url),
@@ -923,6 +938,15 @@ fn diag_log(msg: &str) {
 }
 
 fn resolve_cache_dir() -> String {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let cache_dir = PathBuf::from(local_app_data)
+            .join("NeoWeb")
+            .join("UserData")
+            .join("cef_cache");
+        if std::fs::create_dir_all(&cache_dir).is_ok() {
+            return cache_dir.to_string_lossy().into_owned();
+        }
+    }
     let base = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))

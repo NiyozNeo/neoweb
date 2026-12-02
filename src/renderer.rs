@@ -12,6 +12,7 @@ use winit::window::Window;
 
 use crate::browser::{BrowserManager, OsrFrameData, Tab, TabId};
 use crate::storage::SearchEngine;
+use crate::updater::{CURRENT_VERSION, UpdateStatus};
 
 const NEOWEB_LOGO_PNG: &[u8] = include_bytes!("../assets/neoweb_64.png");
 
@@ -81,6 +82,10 @@ pub enum UiAction {
     ToggleHistory,
     ClearHistory,
     ToggleSettings,
+    CheckForUpdates,
+    DownloadUpdate,
+    InstallUpdate,
+    ToggleAutoCheckUpdates,
     ZoomReset,
     Navigate(String),
     FindQueryChanged,
@@ -1493,6 +1498,14 @@ fn render_nav_bar(
 
                 let adblock_on = manager.is_adblock_enabled();
                 let blocked_count = manager.blocked_ads();
+                let update_status = manager.updater.status();
+                let update_pill_w = match &update_status {
+                    UpdateStatus::Available(_) => 104.0,
+                    UpdateStatus::Downloading { .. } => 108.0,
+                    UpdateStatus::Verifying { .. } => 96.0,
+                    UpdateStatus::ReadyToInstall { .. } => 126.0,
+                    _ => 0.0,
+                };
                 let shield_w = if adblock_on && blocked_count > 0 {
                     52.0
                 } else {
@@ -1503,8 +1516,8 @@ fn render_nav_bar(
                 } else {
                     0.0
                 };
-                // Split + Shield + History + DevTools + Settings
-                let right_toolbar_width = shield_w + 136.0 + caption_w;
+                // Split + Shield + History + DevTools + Settings + optional Update pill
+                let right_toolbar_width = shield_w + 136.0 + caption_w + update_pill_w;
                 let omnibox_width = (ui.available_width() - right_toolbar_width).max(160.0);
                 let omnibox_height = 32.0;
                 let is_bookmarked = manager.is_active_bookmarked();
@@ -1767,6 +1780,122 @@ fn render_nav_bar(
                 .clicked()
                 {
                     actions.push(UiAction::ToggleSettings);
+                }
+
+                // Live Auto-Updater Pill (visible when an update is available, downloading, or ready)
+                match &update_status {
+                    UpdateStatus::Available(rel) => {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(98.0, 24.0), Sense::click());
+                        let bg = if resp.hovered() {
+                            ACCENT_BLUE
+                        } else {
+                            ACCENT_BLUE_DIM
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(12), bg);
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            format!("Update v{}", rel.version),
+                            FontId::proportional(11.5),
+                            Color32::WHITE,
+                        );
+                        if resp
+                            .on_hover_text(format!(
+                                "NeoWeb v{} is available ({}). Click to download.",
+                                rel.version, rel.size_label
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::DownloadUpdate);
+                        }
+                    }
+                    UpdateStatus::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        let pct = if *total > 0 {
+                            ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32
+                        } else {
+                            0
+                        };
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(102.0, 24.0), Sense::click());
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(12), BG_OMNIBOX);
+                        if *total > 0 {
+                            let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                            let fill_r = Rect::from_min_max(
+                                r.min,
+                                Pos2::new(r.min.x + r.width() * frac, r.max.y),
+                            );
+                            ui.painter().rect_filled(
+                                fill_r,
+                                CornerRadius::same(12),
+                                Color32::from_rgb(38, 76, 146),
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(12),
+                            Stroke::new(1.0, ACCENT_BLUE_DIM),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            format!("Updating {pct}%"),
+                            FontId::proportional(11.0),
+                            TEXT_PRIMARY,
+                        );
+                        if resp
+                            .on_hover_text(format!("Downloading NeoWeb v{version}..."))
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleSettings);
+                        }
+                    }
+                    UpdateStatus::Verifying { version } => {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(90.0, 24.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(12), BG_OMNIBOX);
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            "Verifying...",
+                            FontId::proportional(11.0),
+                            ACCENT_BLUE,
+                        );
+                        resp.on_hover_text(format!("Verifying SHA-256 for NeoWeb v{version}"));
+                    }
+                    UpdateStatus::ReadyToInstall { version, .. } => {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(120.0, 24.0), Sense::click());
+                        let bg = if resp.hovered() {
+                            Color32::from_rgb(52, 196, 118)
+                        } else {
+                            Color32::from_rgb(32, 152, 92)
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(12), bg);
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            "Restart to Update",
+                            FontId::proportional(11.5),
+                            Color32::WHITE,
+                        );
+                        if resp
+                            .on_hover_text(format!(
+                                "NeoWeb v{version} is verified and ready. Click to restart & install."
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::InstallUpdate);
+                        }
+                    }
+                    _ => {}
                 }
 
                 if include_window_controls {
@@ -2402,6 +2531,171 @@ fn render_settings_drawer(
                             manager.is_adblock_enabled(),
                         ) {
                             actions.push(UiAction::ToggleAdblock);
+                        }
+                        if settings_toggle_row(
+                            ui,
+                            "Auto-Check for Updates",
+                            manager.settings.auto_check_updates,
+                        ) {
+                            actions.push(UiAction::ToggleAutoCheckUpdates);
+                        }
+
+                        menu_divider(ui);
+
+                        // Auto-Updater Status & Controls
+                        let upd_status = manager.updater.status();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("NeoWeb v{CURRENT_VERSION}"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (badge, color) = match &upd_status {
+                                    UpdateStatus::Idle => ("Ready".to_string(), TEXT_MUTED),
+                                    UpdateStatus::Checking => ("Checking...".to_string(), ACCENT_BLUE),
+                                    UpdateStatus::UpToDate => ("Up to date".to_string(), SECURE_GREEN),
+                                    UpdateStatus::Available(r) => {
+                                        (format!("v{} available", r.version), ACCENT_BLUE)
+                                    }
+                                    UpdateStatus::Downloading { .. } => {
+                                        ("Downloading...".to_string(), ACCENT_BLUE)
+                                    }
+                                    UpdateStatus::Verifying { .. } => {
+                                        ("Verifying SHA-256...".to_string(), ACCENT_BLUE)
+                                    }
+                                    UpdateStatus::ReadyToInstall { version, .. } => {
+                                        (format!("v{version} ready"), SECURE_GREEN)
+                                    }
+                                    UpdateStatus::Error(_) => {
+                                        ("Check failed".to_string(), Color32::from_rgb(248, 113, 113))
+                                    }
+                                };
+                                ui.label(egui::RichText::new(badge).size(11.5).color(color));
+                            });
+                        });
+
+                        match &upd_status {
+                            UpdateStatus::Downloading {
+                                downloaded, total, ..
+                            } => {
+                                let frac = if *total > 0 {
+                                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 8.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar_r, CornerRadius::same(4), BG_OMNIBOX);
+                                let fill_r = Rect::from_min_max(
+                                    bar_r.min,
+                                    Pos2::new(bar_r.min.x + bar_r.width() * frac, bar_r.max.y),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_r,
+                                    CornerRadius::same(4),
+                                    ACCENT_BLUE,
+                                );
+                                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                                let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{dl_mb:.1} MB / {tot_mb:.1} MB ({:.0}%)",
+                                        frac * 100.0
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            }
+                            UpdateStatus::Available(rel) => {
+                                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 30.0),
+                                    Sense::click(),
+                                );
+                                let bg = if btn_resp.hovered() {
+                                    ACCENT_BLUE
+                                } else {
+                                    ACCENT_BLUE_DIM
+                                };
+                                ui.painter().rect_filled(btn_r, CornerRadius::same(8), bg);
+                                let size_suffix = if rel.size_label.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", rel.size_label)
+                                };
+                                ui.painter().text(
+                                    btn_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("Download v{}{size_suffix}", rel.version),
+                                    FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                if btn_resp.clicked() {
+                                    actions.push(UiAction::DownloadUpdate);
+                                }
+                            }
+                            UpdateStatus::ReadyToInstall { version, .. } => {
+                                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 30.0),
+                                    Sense::click(),
+                                );
+                                let bg = if btn_resp.hovered() {
+                                    Color32::from_rgb(52, 196, 118)
+                                } else {
+                                    Color32::from_rgb(32, 152, 92)
+                                };
+                                ui.painter().rect_filled(btn_r, CornerRadius::same(8), bg);
+                                ui.painter().text(
+                                    btn_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("Restart & Install v{version}"),
+                                    FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                if btn_resp.clicked() {
+                                    actions.push(UiAction::InstallUpdate);
+                                }
+                            }
+                            UpdateStatus::Checking | UpdateStatus::Verifying { .. } => {}
+                            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                                if let UpdateStatus::Error(msg) = &upd_status {
+                                    ui.label(
+                                        egui::RichText::new(msg)
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(248, 113, 113)),
+                                    );
+                                }
+                                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 28.0),
+                                    Sense::click(),
+                                );
+                                let bg = if btn_resp.hovered() {
+                                    BG_BUTTON_HOVER
+                                } else {
+                                    BG_OMNIBOX
+                                };
+                                ui.painter().rect_filled(btn_r, CornerRadius::same(8), bg);
+                                ui.painter().rect_stroke(
+                                    btn_r,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.0, BORDER_OMNIBOX),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    btn_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Check for Updates",
+                                    FontId::proportional(12.0),
+                                    TEXT_PRIMARY,
+                                );
+                                if btn_resp.clicked() {
+                                    actions.push(UiAction::CheckForUpdates);
+                                }
+                            }
                         }
 
                         menu_divider(ui);

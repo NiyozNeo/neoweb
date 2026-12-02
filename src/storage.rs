@@ -71,6 +71,8 @@ pub struct AppSettings {
     pub vertical_tabs: bool,
     #[serde(default = "default_true")]
     pub adblock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -80,6 +82,7 @@ impl Default for AppSettings {
             show_bookmarks_bar: true,
             vertical_tabs: false,
             adblock_enabled: true,
+            auto_check_updates: true,
         }
     }
 }
@@ -97,8 +100,18 @@ fn default_true() -> bool {
     true
 }
 
-/// Returns a writable data directory for bookmarks, history, settings, and session state.
+/// Returns a persistent user profile directory (`%LOCALAPPDATA%\NeoWeb\UserData\neoweb_data`)
+/// so bookmarks, history, settings, and open tabs survive auto-updates.
 pub fn app_data_dir() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data)
+            .join("NeoWeb")
+            .join("UserData")
+            .join("neoweb_data");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
     let base = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
