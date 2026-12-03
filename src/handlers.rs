@@ -261,18 +261,53 @@ wrap_load_handler! {
         fn on_load_error(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             error_code: cef::Errorcode,
             error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
-            eprintln!(
-                "Load error ({:?}): code={:?}, text={:?}, url={:?}",
-                self.tab_id,
-                error_code,
-                error_text.map(|s| s.to_string()),
-                failed_url.map(|s| s.to_string()),
+            // Ignore ERR_ABORTED (-3) which fires normally during redirects or user stop.
+            if error_code == cef::Errorcode::ABORTED {
+                return;
+            }
+            let Some(frame) = frame else {
+                return;
+            };
+            if frame.is_main() == 0 {
+                return;
+            }
+            let url = failed_url.map(|s| s.to_string()).unwrap_or_default();
+            if url.starts_with("data:") {
+                return;
+            }
+            let err_str = error_text
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{error_code:?}"));
+            let safe_url = url
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let safe_err = err_str
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let js_url = url.replace('\\', "\\\\").replace('\'', "\\'");
+            let html = format!(
+                r##"<!doctype html><html><head><meta charset="utf-8"><title>Page Unavailable — NeoWeb</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e1016;color:#ecf0f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}.card{{max-width:480px;padding:32px;border-radius:16px;background:#161924;border:1px solid #262b39;box-shadow:0 16px 40px rgba(0,0,0,.45)}}h1{{margin:0 0 10px;font-size:20px}}p{{margin:0 0 14px;color:#9ca5b8;font-size:14px;line-height:1.5;word-break:break-word}}.code{{font-family:Consolas,monospace;font-size:12px;color:#f87171;background:#241418;padding:6px 10px;border-radius:8px;display:inline-block;margin-bottom:20px}}button{{background:#386cc4;color:#fff;border:0;padding:10px 18px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}}button:hover{{background:#5698ff}}</style></head><body><div class="card"><h1>This site can’t be reached</h1><p>NeoWeb couldn’t load <strong>{safe_url}</strong>. Check your internet connection or the address and try again.</p><div class="code">{safe_err}</div><br><button onclick="location.href='{js_url}'">Try Again</button></div></body></html>"##
             );
+            let encoded: String = html
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            let data_url = CefString::from(format!("data:text/html;charset=utf-8,{encoded}").as_str());
+            frame.load_url(Some(&data_url));
         }
     }
 }

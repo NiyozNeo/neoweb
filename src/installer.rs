@@ -12,11 +12,15 @@ use tar::Archive;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAYLOAD: &[u8] = include_bytes!("../target/neoweb-payload.tar.gz");
 
-fn install_dir() -> PathBuf {
+fn neoweb_root() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("NeoWeb").join(VERSION)
+    base.join("NeoWeb")
+}
+
+fn install_dir() -> PathBuf {
+    neoweb_root().join(VERSION)
 }
 
 #[cfg(target_os = "windows")]
@@ -24,16 +28,17 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let needle = format!(",\"{pid}\",");
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let out = Command::new("tasklist.exe")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         match out {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout);
-                if !text.contains(&pid.to_string()) {
+                if !text.contains(&needle) {
                     break;
                 }
             }
@@ -56,6 +61,42 @@ fn parse_wait_pid() -> Option<u32> {
         }
     }
     None
+}
+
+/// Removes older unpacked NeoWeb version folders and stale downloaded update installers
+/// so repeated auto-updates don't accumulate hundreds of megabytes on disk.
+fn cleanup_old_versions() {
+    let root = neoweb_root();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == VERSION || name.eq_ignore_ascii_case("UserData") || name.eq_ignore_ascii_case("updates") {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    let updates_dir = root.join("updates");
+    if let Ok(entries) = fs::read_dir(&updates_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if current_exe.as_ref().is_some_and(|cur| cur == &path) {
+                continue;
+            }
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn create_shortcuts(exe_path: &Path) {
@@ -114,6 +155,9 @@ fn main() {
     if let Some(pid) = parse_wait_pid() {
         wait_for_pid_exit(pid, Duration::from_secs(15));
     }
+
+    // Clean up previous unpacked versions and old downloaded installers.
+    cleanup_old_versions();
 
     if exe_path.exists() {
         let mut cmd = Command::new(&exe_path);

@@ -802,10 +802,24 @@ impl BrowserManager {
             self.url_input.clear();
             self.split_tab_id = None;
         } else {
-            if self.active_index >= self.tabs.len() {
+            // Prefer staying in the closed tab's workspace if another tab exists there.
+            let closed_ws = tab.workspace_id;
+            if let Some(same_ws_idx) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.workspace_id == closed_ws)
+                .map(|(i, _)| i)
+                .min_by_key(|&i| i.abs_diff(index.min(self.tabs.len() - 1)))
+            {
+                self.active_index = same_ws_idx;
+            } else if self.active_index >= self.tabs.len() {
                 self.active_index = self.tabs.len() - 1;
             } else if index < self.active_index {
                 self.active_index = self.active_index.saturating_sub(1);
+            }
+            if let Some(active) = self.tabs.get(self.active_index) {
+                self.active_workspace = active.workspace_id.min(WORKSPACES.len() - 1);
             }
             if self.active_tab().map(|t| t.id) == self.split_tab_id {
                 self.split_tab_id = None;
@@ -855,21 +869,61 @@ impl BrowserManager {
     }
 
     pub fn next_tab(&mut self) {
-        if self.tabs.len() > 1 {
-            let next = (self.active_index + 1) % self.tabs.len();
+        let ws_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.workspace_id == self.active_workspace)
+            .map(|(i, _)| i)
+            .collect();
+        if ws_indices.len() > 1
+            && let Some(pos) = ws_indices.iter().position(|&i| i == self.active_index)
+        {
+            let next = ws_indices[(pos + 1) % ws_indices.len()];
             self.switch_tab(next);
         }
     }
 
     pub fn prev_tab(&mut self) {
-        if self.tabs.len() > 1 {
-            let prev = if self.active_index == 0 {
-                self.tabs.len() - 1
+        let ws_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.workspace_id == self.active_workspace)
+            .map(|(i, _)| i)
+            .collect();
+        if ws_indices.len() > 1
+            && let Some(pos) = ws_indices.iter().position(|&i| i == self.active_index)
+        {
+            let prev = if pos == 0 {
+                ws_indices[ws_indices.len() - 1]
             } else {
-                self.active_index - 1
+                ws_indices[pos - 1]
             };
             self.switch_tab(prev);
         }
+    }
+
+    /// Switches to the Nth tab inside the active workspace (`Ctrl+1..9`; `8` = last tab).
+    pub fn switch_workspace_tab(&mut self, slot: usize) {
+        let ws_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.workspace_id == self.active_workspace)
+            .map(|(i, _)| i)
+            .collect();
+        if ws_indices.is_empty() {
+            return;
+        }
+        let target = if slot == 8 {
+            ws_indices[ws_indices.len() - 1]
+        } else if let Some(&idx) = ws_indices.get(slot) {
+            idx
+        } else {
+            return;
+        };
+        self.switch_tab(target);
     }
 
     /// Reorders tabs via drag-and-drop, keeping `active_index` pointing to the same tab.
@@ -1401,18 +1455,24 @@ impl BrowserManager {
         };
         tab.pinned = !tab.pinned;
         let pinned_now = tab.pinned;
+        let tab_ws = tab.workspace_id;
         let active_id = self.active_tab().map(|t| t.id);
 
         if pinned_now {
-            // Move right after the last pinned tab
+            // Move right after the last pinned tab in the same workspace
             let target = self
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(i, t)| *i != index && t.pinned)
+                .filter(|(i, t)| *i != index && t.pinned && t.workspace_id == tab_ws)
                 .map(|(i, _)| i + 1)
                 .max()
-                .unwrap_or(0)
+                .unwrap_or_else(|| {
+                    self.tabs
+                        .iter()
+                        .position(|t| t.workspace_id == tab_ws)
+                        .unwrap_or(0)
+                })
                 .min(self.tabs.len() - 1);
             if index != target {
                 let item = self.tabs.remove(index);

@@ -108,12 +108,7 @@ impl BrowserApp {
                 self.manager.viewport_focused = true;
             }
             ShortcutAction::SwitchToTab(idx) => {
-                let target = if idx == 8 && !self.manager.tabs.is_empty() {
-                    self.manager.tabs.len() - 1
-                } else {
-                    idx
-                };
-                self.manager.switch_tab(target);
+                self.manager.switch_workspace_tab(idx);
                 if let Some(renderer) = &self.renderer {
                     renderer.unfocus_url_bar();
                 }
@@ -433,7 +428,8 @@ impl ApplicationHandler for BrowserApp {
             // Only intercept Escape when an overlay is open; otherwise let the page handle Esc.
             let should_intercept = match shortcut {
                 ShortcutAction::DismissOverlay => {
-                    self.manager.find_open
+                    self.manager.command_palette_open
+                        || self.manager.find_open
                         || self.manager.context_menu.is_some()
                         || self.manager.history_open
                         || self.manager.settings_open
@@ -456,6 +452,8 @@ impl ApplicationHandler for BrowserApp {
         );
         let egui_text_focused = self.manager.url_bar_focused
             || self.manager.find_bar_focused
+            || self.manager.command_palette_open
+            || self.manager.palette_focused
             || self.manager.history_open
             || self.manager.settings_open;
         let forward_to_egui =
@@ -494,13 +492,27 @@ impl ApplicationHandler for BrowserApp {
                 {
                     window.set_cursor(resize_direction_cursor(dir));
                 }
-                let host = self.manager.active_host();
-                self.input.handle_cursor_moved(
-                    *position,
-                    scale_factor,
-                    self.viewport_rect,
-                    host.as_ref(),
-                );
+                let lx = (position.x as f32) / scale_factor.max(0.5);
+                let ly = (position.y as f32) / scale_factor.max(0.5);
+                if let Some(split_rect) = self.split_viewport_rect
+                    && split_rect.contains(egui::pos2(lx, ly))
+                {
+                    let split_host = self.manager.split_host();
+                    self.input.handle_cursor_moved(
+                        *position,
+                        scale_factor,
+                        split_rect,
+                        split_host.as_ref(),
+                    );
+                } else {
+                    let host = self.manager.active_host();
+                    self.input.handle_cursor_moved(
+                        *position,
+                        scale_factor,
+                        self.viewport_rect,
+                        host.as_ref(),
+                    );
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.last_cursor_pos = None;
@@ -518,7 +530,8 @@ impl ApplicationHandler for BrowserApp {
                     return;
                 }
                 if egui_consumed
-                    && (self.manager.find_open
+                    && (self.manager.command_palette_open
+                        || self.manager.find_open
                         || self.manager.context_menu.is_some()
                         || self.manager.history_open
                         || self.manager.settings_open
@@ -567,13 +580,29 @@ impl ApplicationHandler for BrowserApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let host = self.manager.active_host();
-                self.input.handle_mouse_wheel(
-                    *delta,
-                    scale_factor,
-                    self.viewport_rect,
-                    host.as_ref(),
-                );
+                if let (Some(split_rect), Some(pos)) =
+                    (self.split_viewport_rect, self.last_cursor_pos)
+                    && split_rect.contains(egui::pos2(
+                        (pos.x as f32) / scale_factor.max(0.5),
+                        (pos.y as f32) / scale_factor.max(0.5),
+                    ))
+                {
+                    let split_host = self.manager.split_host();
+                    self.input.handle_mouse_wheel(
+                        *delta,
+                        scale_factor,
+                        split_rect,
+                        split_host.as_ref(),
+                    );
+                } else {
+                    let host = self.manager.active_host();
+                    self.input.handle_mouse_wheel(
+                        *delta,
+                        scale_factor,
+                        self.viewport_rect,
+                        host.as_ref(),
+                    );
+                }
             }
             WindowEvent::KeyboardInput {
                 event: key_event,
@@ -1022,6 +1051,7 @@ fn main() {
         no_sandbox: 1,
         windowless_rendering_enabled: 1,
         external_message_pump: 1,
+        persist_session_cookies: 1,
         root_cache_path: CefString::from(cache_dir.as_str()),
         ..Default::default()
     };
