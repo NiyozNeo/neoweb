@@ -11,6 +11,9 @@ use serde::Deserialize;
 /// Current browser version compiled from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Bundled CEF runtime version; matching releases use fast in-place binary patches instead of the full 190 MB installer.
+pub const CURRENT_CEF_VERSION: &str = "158.0.0";
+
 /// Live release manifest served by `neoweb.neow.pro`.
 pub const RELEASES_URL: &str = "https://neoweb.neow.pro/releases.json";
 const RELEASES_ORIGIN: &str = "https://neoweb.neow.pro";
@@ -35,18 +38,61 @@ pub struct ReleaseInfo {
     pub size_label: String,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub cef_version: String,
+    #[serde(default)]
+    pub patch_url: String,
+    #[serde(default)]
+    pub patch_size_bytes: u64,
+    #[serde(default)]
+    pub patch_size_label: String,
+    #[serde(default)]
+    pub patch_sha256: String,
 }
 
 impl ReleaseInfo {
-    pub fn full_download_url(&self) -> String {
-        if self.download_url.starts_with("http://") || self.download_url.starts_with("https://") {
-            self.download_url.clone()
+    /// Returns `true` when this release can be applied as a small binary patch over the
+    /// existing CEF runtime instead of re-downloading the full installer.
+    pub fn use_fast_patch(&self) -> bool {
+        self.cef_version == CURRENT_CEF_VERSION
+            && !self.patch_url.is_empty()
+            && !self.patch_sha256.is_empty()
+    }
+
+    pub fn effective_download_url(&self) -> String {
+        let raw = if self.use_fast_patch() {
+            &self.patch_url
         } else {
-            format!(
-                "{}/{}",
-                RELEASES_ORIGIN,
-                self.download_url.trim_start_matches('/')
-            )
+            &self.download_url
+        };
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.clone()
+        } else {
+            format!("{}/{}", RELEASES_ORIGIN, raw.trim_start_matches('/'))
+        }
+    }
+
+    pub fn effective_sha256(&self) -> &str {
+        if self.use_fast_patch() {
+            &self.patch_sha256
+        } else {
+            &self.sha256
+        }
+    }
+
+    pub fn effective_size_bytes(&self) -> u64 {
+        if self.use_fast_patch() && self.patch_size_bytes > 0 {
+            self.patch_size_bytes
+        } else {
+            self.size_bytes
+        }
+    }
+
+    pub fn effective_size_label(&self) -> String {
+        if self.use_fast_patch() && !self.patch_size_label.is_empty() {
+            format!("{} patch", self.patch_size_label)
+        } else {
+            self.size_label.clone()
         }
     }
 }
@@ -69,6 +115,7 @@ pub enum UpdateStatus {
     ReadyToInstall {
         version: String,
         installer_path: PathBuf,
+        is_patch: bool,
     },
     Error(String),
 }
@@ -169,7 +216,8 @@ impl AutoUpdater {
 
         let updater = self.clone();
         let version = release.version.clone();
-        let total_expected = release.size_bytes;
+        let is_patch = release.use_fast_patch();
+        let total_expected = release.effective_size_bytes();
 
         updater.set_status(UpdateStatus::Downloading {
             version: version.clone(),
@@ -183,6 +231,7 @@ impl AutoUpdater {
                     updater.set_status(UpdateStatus::ReadyToInstall {
                         version,
                         installer_path,
+                        is_patch,
                     });
                 }
                 Err(err) => {
@@ -192,29 +241,76 @@ impl AutoUpdater {
         });
     }
 
-    /// Spawns the verified installer with `--wait-pid <current_pid>` so it waits for
-    /// this NeoWeb process to exit cleanly before installing and relaunching.
+    /// Applies a fast binary patch in-place (reusing the existing CEF runtime!) or spawns
+    /// the full installer with `--wait-pid <current_pid>` when CEF itself changed.
     pub fn launch_installer(&self) -> bool {
-        let installer_path = {
+        let (installer_path, is_patch) = {
             let Ok(guard) = self.status.lock() else {
                 return false;
             };
             match &*guard {
-                UpdateStatus::ReadyToInstall { installer_path, .. } => installer_path.clone(),
+                UpdateStatus::ReadyToInstall {
+                    installer_path,
+                    is_patch,
+                    ..
+                } => (installer_path.clone(), *is_patch),
                 _ => return false,
             }
         };
 
         if !installer_path.exists() {
             self.set_status(UpdateStatus::Error(
-                "Downloaded installer was removed before launch.".to_string(),
+                "Downloaded update file was removed before launch.".to_string(),
             ));
             return false;
         }
 
-        let pid = std::process::id().to_string();
+        let pid = std::process::id();
+        if is_patch {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+                let Ok(current_exe) = std::env::current_exe() else {
+                    self.set_status(UpdateStatus::Error(
+                        "Could not locate current NeoWeb.exe path.".to_string(),
+                    ));
+                    return false;
+                };
+                let src = installer_path.to_string_lossy().replace('\'', "''");
+                let dst = current_exe.to_string_lossy().replace('\'', "''");
+                let work_dir = current_exe
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\'', "''"))
+                    .unwrap_or_default();
+
+                // Wait for NeoWeb.exe to exit, swap the verified binary in place, clean up temp patch, and relaunch.
+                let script = format!(
+                    "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 300; \
+                     Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force; \
+                     Remove-Item -LiteralPath '{src}' -Force -ErrorAction SilentlyContinue; \
+                     Start-Process -FilePath '{dst}' -WorkingDirectory '{work_dir}'"
+                );
+                return match Command::new("powershell.exe")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                {
+                    Ok(_) => true,
+                    Err(err) => {
+                        self.set_status(UpdateStatus::Error(format!(
+                            "Failed to launch patch applier: {err}"
+                        )));
+                        false
+                    }
+                };
+            }
+        }
+
         match Command::new(&installer_path)
-            .args(["--wait-pid", &pid])
+            .args(["--wait-pid", &pid.to_string()])
             .spawn()
         {
             Ok(_) => true,
@@ -272,7 +368,12 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
 
 fn download_and_verify(release: &ReleaseInfo, updater: &AutoUpdater) -> Result<PathBuf, String> {
     let dir = updates_dir();
-    let filename = if release.filename.is_empty() {
+    let is_patch = release.use_fast_patch();
+    let expected_sha = release.effective_sha256();
+    let expected_size = release.effective_size_bytes();
+    let filename = if is_patch {
+        format!("NeoWeb-Patch-{}.exe", release.version)
+    } else if release.filename.is_empty() {
         format!("NeoWeb-Setup-{}.exe", release.version)
     } else {
         release.filename.clone()
@@ -280,20 +381,20 @@ fn download_and_verify(release: &ReleaseInfo, updater: &AutoUpdater) -> Result<P
     let final_path = dir.join(&filename);
     let part_path = dir.join(format!("{filename}.part"));
 
-    // Reuse already-verified installer if present on disk.
-    if final_path.exists() && !release.sha256.is_empty() {
+    // Reuse already-verified update file if present on disk.
+    if final_path.exists() && !expected_sha.is_empty() {
         updater.set_status(UpdateStatus::Verifying {
             version: release.version.clone(),
         });
         if let Ok(existing_hash) = sha256_file(&final_path)
-            && existing_hash.eq_ignore_ascii_case(&release.sha256)
+            && existing_hash.eq_ignore_ascii_case(expected_sha)
         {
             return Ok(final_path);
         }
         let _ = fs::remove_file(&final_path);
     }
 
-    let url = release.full_download_url();
+    let url = release.effective_download_url();
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
@@ -311,7 +412,7 @@ fn download_and_verify(release: &ReleaseInfo, updater: &AutoUpdater) -> Result<P
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(release.size_bytes);
+        .unwrap_or(expected_size);
 
     let mut reader = resp.body_mut().as_reader();
     let mut file = File::create(&part_path)
@@ -332,7 +433,7 @@ fn download_and_verify(release: &ReleaseInfo, updater: &AutoUpdater) -> Result<P
             .map_err(|e| format!("Disk write error: {e}"))?;
         downloaded += n as u64;
 
-        if downloaded.saturating_sub(last_reported) >= 256 * 1024 || downloaded == content_length {
+        if downloaded.saturating_sub(last_reported) >= 128 * 1024 || downloaded == content_length {
             last_reported = downloaded;
             updater.set_status(UpdateStatus::Downloading {
                 version: release.version.clone(),
@@ -348,10 +449,10 @@ fn download_and_verify(release: &ReleaseInfo, updater: &AutoUpdater) -> Result<P
         version: release.version.clone(),
     });
 
-    if !release.sha256.is_empty() {
+    if !expected_sha.is_empty() {
         let actual = sha256_file(&part_path)
-            .map_err(|e| format!("Failed hashing downloaded installer: {e}"))?;
-        if !actual.eq_ignore_ascii_case(&release.sha256) {
+            .map_err(|e| format!("Failed hashing downloaded update: {e}"))?;
+        if !actual.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_file(&part_path);
             return Err("SHA-256 verification failed. Update aborted for safety.".to_string());
         }

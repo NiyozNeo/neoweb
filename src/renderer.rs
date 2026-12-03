@@ -2067,7 +2067,8 @@ fn render_nav_bar(
                         if resp
                             .on_hover_text(format!(
                                 "NeoWeb v{} is available ({}). Click to download.",
-                                rel.version, rel.size_label
+                                rel.version,
+                                rel.effective_size_label()
                             ))
                             .clicked()
                         {
@@ -2951,10 +2952,11 @@ fn render_settings_drawer(
                                     ACCENT_BLUE_DIM
                                 };
                                 ui.painter().rect_filled(btn_r, CornerRadius::same(8), bg);
-                                let size_suffix = if rel.size_label.is_empty() {
+                                let eff_label = rel.effective_size_label();
+                                let size_suffix = if eff_label.is_empty() {
                                     String::new()
                                 } else {
-                                    format!(" ({})", rel.size_label)
+                                    format!(" ({eff_label})")
                                 };
                                 ui.painter().text(
                                     btn_r.center(),
