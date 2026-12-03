@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
@@ -12,6 +12,13 @@ use winit::window::CursorIcon;
 use crate::handlers::TabClient;
 use crate::storage::{self, AppSettings, HistoryEntry, SearchEngine};
 use crate::updater::AutoUpdater;
+
+/// Built-in NeoWeb Workspaces: `(label, [r, g, b])`.
+pub const WORKSPACES: [(&str, [u8; 3]); 3] = [
+    ("Personal", [86, 152, 255]),
+    ("Work", [168, 85, 247]),
+    ("Dev", [52, 211, 153]),
+];
 
 /// Unique identifier for a browser tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,6 +194,8 @@ pub struct Tab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_muted: bool,
+    pub pinned: bool,
+    pub workspace_id: usize,
     pub zoom_level: f64,
     pub favicon_url: Option<String>,
     pub favicon_rgba: Option<(Vec<u8>, u32, u32)>,
@@ -219,6 +228,7 @@ pub struct PollResult {
 pub struct BrowserManager {
     pub tabs: Vec<Tab>,
     pub active_index: usize,
+    pub active_workspace: usize,
     pub split_tab_id: Option<TabId>,
     pub split_ratio: f32,
     next_tab_id: u64,
@@ -236,6 +246,12 @@ pub struct BrowserManager {
     pub find_query: String,
     pub focus_find_requested: bool,
     pub find_bar_focused: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected: usize,
+    pub focus_palette_requested: bool,
+    pub palette_focused: bool,
+    pub toast: Option<(String, Option<String>, Instant)>,
     pub history_open: bool,
     pub history_filter: String,
     pub settings_open: bool,
@@ -267,6 +283,7 @@ impl BrowserManager {
         Self {
             tabs: Vec::new(),
             active_index: 0,
+            active_workspace: 0,
             split_tab_id: None,
             split_ratio: 0.5,
             next_tab_id: 1,
@@ -284,6 +301,12 @@ impl BrowserManager {
             find_query: String::new(),
             focus_find_requested: false,
             find_bar_focused: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
+            focus_palette_requested: false,
+            palette_focused: false,
+            toast: None,
             history_open: false,
             history_filter: String::new(),
             settings_open: false,
@@ -307,11 +330,24 @@ impl BrowserManager {
             self.adblock_enabled
                 .store(session.adblock_enabled, Ordering::Relaxed);
             self.settings.adblock_enabled = session.adblock_enabled;
+            self.active_workspace = session.active_workspace.min(WORKSPACES.len() - 1);
             let target_active = session
                 .active_index
                 .min(session.tabs.len().saturating_sub(1));
-            for url in &session.tabs {
+            for (i, url) in session.tabs.iter().enumerate() {
+                let ws = session
+                    .tab_workspaces
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(WORKSPACES.len() - 1);
+                let prev_ws = self.active_workspace;
+                self.active_workspace = ws;
                 self.create_tab(url, viewport_size, scale_factor);
+                self.active_workspace = prev_ws;
+                if let Some(tab) = self.tabs.last_mut() {
+                    tab.pinned = session.tab_pinned.get(i).copied().unwrap_or(false);
+                }
             }
             if !self.tabs.is_empty() {
                 self.switch_tab(target_active);
@@ -334,10 +370,15 @@ impl BrowserManager {
                 }
             })
             .collect();
+        let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+        let workspaces: Vec<usize> = self.tabs.iter().map(|t| t.workspace_id).collect();
         storage::save_session(
             &urls,
             self.active_index,
             self.adblock_enabled.load(Ordering::Relaxed),
+            &pinned,
+            &workspaces,
+            self.active_workspace,
         );
         self.session_dirty = false;
     }
@@ -684,6 +725,8 @@ impl BrowserManager {
             can_go_back: false,
             can_go_forward: false,
             is_muted: false,
+            pinned: false,
+            workspace_id: self.active_workspace,
             zoom_level: 0.0,
             favicon_url: None,
             favicon_rgba: None,
@@ -803,6 +846,9 @@ impl BrowserManager {
         }
 
         self.active_index = index;
+        if let Some(tab) = self.tabs.get(index) {
+            self.active_workspace = tab.workspace_id.min(WORKSPACES.len() - 1);
+        }
         self.context_menu = None;
         self.activate_current_tab();
         self.session_dirty = true;
@@ -1197,11 +1243,26 @@ impl BrowserManager {
                     can_go_back,
                     can_go_forward,
                 } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    let mut finished_idx = None;
+                    if let Some((idx, tab)) = self
+                        .tabs
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, t)| t.id == tab_id)
+                    {
                         tab.is_loading = is_loading;
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
+                        if !is_loading {
+                            finished_idx = Some(idx);
+                        }
                         result.needs_redraw = true;
+                    }
+                    if let Some(idx) = finished_idx
+                        && self.settings.dark_reader_enabled
+                        && let Some(tab) = self.tabs.get(idx)
+                    {
+                        Self::apply_dark_reader_to_tab(tab, true);
                     }
                 }
                 BrowserEvent::CursorChanged { tab_id, cursor } => {
@@ -1301,6 +1362,12 @@ impl BrowserManager {
         if self.updater.take_dirty() {
             result.needs_redraw = true;
         }
+        if let Some((_, _, created_at)) = &self.toast
+            && created_at.elapsed() >= Duration::from_secs(5)
+        {
+            self.toast = None;
+            result.needs_redraw = true;
+        }
 
         result
     }
@@ -1308,6 +1375,184 @@ impl BrowserManager {
     pub fn toggle_auto_check_updates(&mut self) {
         self.settings.auto_check_updates = !self.settings.auto_check_updates;
         storage::save_settings(&self.settings);
+    }
+
+    // -----------------------------------------------------------------------
+    // Workspaces, Pinned Tabs, Dark Reader, Command Palette & Screenshots
+    // -----------------------------------------------------------------------
+
+    /// Switches to workspace `ws` (`0..WORKSPACES.len()`), activating its first tab
+    /// or opening a fresh New Tab if the workspace is empty.
+    pub fn switch_workspace(&mut self, ws: usize, viewport_size: (u32, u32), scale_factor: f32) {
+        let ws = ws.min(WORKSPACES.len() - 1);
+        self.active_workspace = ws;
+        if let Some(idx) = self.tabs.iter().position(|t| t.workspace_id == ws) {
+            self.switch_tab(idx);
+        } else {
+            self.create_tab(storage::NEWTAB_SENTINEL, viewport_size, scale_factor);
+        }
+        self.session_dirty = true;
+    }
+
+    /// Pins or unpins the tab at `index`, keeping pinned tabs grouped at the front.
+    pub fn toggle_pin_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.pinned = !tab.pinned;
+        let pinned_now = tab.pinned;
+        let active_id = self.active_tab().map(|t| t.id);
+
+        if pinned_now {
+            // Move right after the last pinned tab
+            let target = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != index && t.pinned)
+                .map(|(i, _)| i + 1)
+                .max()
+                .unwrap_or(0)
+                .min(self.tabs.len() - 1);
+            if index != target {
+                let item = self.tabs.remove(index);
+                let insert_at = target.min(self.tabs.len());
+                self.tabs.insert(insert_at, item);
+            }
+        }
+        if let Some(aid) = active_id
+            && let Some(new_idx) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_index = new_idx;
+        }
+        self.session_dirty = true;
+    }
+
+    /// Toggles built-in Dark Reader mode across all open tabs and persists the setting.
+    pub fn toggle_dark_reader(&mut self) {
+        self.settings.dark_reader_enabled = !self.settings.dark_reader_enabled;
+        storage::save_settings(&self.settings);
+        let enabled = self.settings.dark_reader_enabled;
+        for tab in &self.tabs {
+            Self::apply_dark_reader_to_tab(tab, enabled);
+        }
+        self.toast = Some((
+            if enabled {
+                "Dark Reader enabled".to_string()
+            } else {
+                "Dark Reader disabled".to_string()
+            },
+            None,
+            Instant::now(),
+        ));
+    }
+
+    fn apply_dark_reader_to_tab(tab: &Tab, enabled: bool) {
+        if storage::is_newtab_url(&tab.url) || tab.url.starts_with("about:") {
+            return;
+        }
+        let Some(browser) = &tab.browser else {
+            return;
+        };
+        let Some(frame) = browser.main_frame() else {
+            return;
+        };
+        let js = if enabled {
+            r##"(function(){
+                var id='__neoweb_dark_reader__';
+                if(document.getElementById(id)) return;
+                var s=document.createElement('style');
+                s.id=id;
+                s.textContent='html{filter:invert(0.92) hue-rotate(180deg) !important;background:#111 !important;} img,video,picture,canvas,svg,iframe,[style*="background-image"]{filter:invert(1) hue-rotate(180deg) !important;}';
+                (document.head||document.documentElement).appendChild(s);
+            })();"##
+        } else {
+            r##"(function(){
+                var el=document.getElementById('__neoweb_dark_reader__');
+                if(el) el.remove();
+            })();"##
+        };
+        let code = CefString::from(js);
+        let url = CefString::from("");
+        frame.execute_java_script(Some(&code), Some(&url), 0);
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.command_palette_open = true;
+        self.command_palette_query.clear();
+        self.command_palette_selected = 0;
+        self.focus_palette_requested = true;
+        self.history_open = false;
+        self.settings_open = false;
+        self.context_menu = None;
+        self.viewport_focused = false;
+        if let Some(host) = self.active_host() {
+            host.set_focus(0);
+        }
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.command_palette_open = false;
+        self.palette_focused = false;
+        self.focus_palette_requested = false;
+    }
+
+    /// Captures the active tab's rendered viewport to a PNG in `Pictures\NeoWeb`.
+    pub fn capture_screenshot(&mut self) {
+        let frame = {
+            let Some(tab) = self.active_tab() else {
+                return;
+            };
+            let Ok(guard) = tab.frame_buffer.lock() else {
+                return;
+            };
+            match &guard.frame {
+                Some(OsrFrameData::CpuBgra {
+                    pixels,
+                    width,
+                    height,
+                }) if *width > 0 && *height > 0 && !pixels.is_empty() => {
+                    Some((*width, *height, pixels.clone()))
+                }
+                _ => None,
+            }
+        };
+        let Some((width, height, bgra)) = frame else {
+            self.toast = Some((
+                "No frame ready to capture yet".to_string(),
+                None,
+                Instant::now(),
+            ));
+            return;
+        };
+
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for px in bgra.chunks_exact(4) {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+
+        let dir = storage::screenshots_dir();
+        let filename = format!("NeoWeb-{}.png", storage::now_unix_secs());
+        let path = dir.join(&filename);
+        match image::save_buffer(&path, &rgba, width, height, image::ColorType::Rgba8) {
+            Ok(()) => {
+                self.toast = Some((
+                    format!("Screenshot saved: {filename}"),
+                    Some(path.to_string_lossy().into_owned()),
+                    Instant::now(),
+                ));
+            }
+            Err(err) => {
+                self.toast = Some((
+                    format!("Screenshot failed: {err}"),
+                    None,
+                    Instant::now(),
+                ));
+            }
+        }
     }
 
     /// Persists session & history, closes all browsers, and releases all CEF references before `cef::shutdown()`.

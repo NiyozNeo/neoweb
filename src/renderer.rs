@@ -10,7 +10,7 @@ use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-use crate::browser::{BrowserManager, OsrFrameData, Tab, TabId};
+use crate::browser::{BrowserManager, OsrFrameData, Tab, TabId, WORKSPACES};
 use crate::storage::SearchEngine;
 use crate::updater::{CURRENT_VERSION, UpdateStatus};
 
@@ -22,6 +22,10 @@ pub fn url_bar_id() -> egui::Id {
 
 pub fn find_bar_id() -> egui::Id {
     egui::Id::unique("browser_find_bar")
+}
+
+pub fn palette_input_id() -> egui::Id {
+    egui::Id::unique("browser_command_palette_input")
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +90,12 @@ pub enum UiAction {
     DownloadUpdate,
     InstallUpdate,
     ToggleAutoCheckUpdates,
+    SwitchWorkspace(usize),
+    TogglePinTab(usize),
+    ToggleDarkReader,
+    ToggleCommandPalette,
+    CaptureScreenshot,
+    DismissToast,
     ZoomReset,
     Navigate(String),
     FindQueryChanged,
@@ -627,6 +637,20 @@ impl Renderer {
                 render_settings_drawer(ui, manager, viewport_rect, &mut actions);
             }
 
+            // Command Palette (`Ctrl+K`)
+            if manager.command_palette_open && viewport_rect.is_positive() {
+                render_command_palette(ui, manager, viewport_rect, &mut actions);
+            } else {
+                manager.palette_focused = false;
+            }
+
+            // Bottom-Right Toast Notification (Screenshot saved, Dark Reader, etc.)
+            if let Some((msg, path, _)) = manager.toast.clone()
+                && viewport_rect.is_positive()
+            {
+                render_toast(ui, &msg, path.as_deref(), viewport_rect, &mut actions);
+            }
+
             // Custom Dark Right-Click Context Menu
             if let Some(menu) = manager.context_menu.clone()
                 && viewport_rect.is_positive()
@@ -640,6 +664,7 @@ impl Renderer {
             .handle_platform_output(window, full_output.platform_output);
 
         let has_overlay = manager.find_open
+            || manager.command_palette_open
             || manager.context_menu.is_some()
             || manager.history_open
             || manager.settings_open
@@ -853,17 +878,28 @@ fn render_tab_strip(
         .show_separator_line(false)
         .frame(tab_strip_frame)
         .show(ui, |ui| {
-            let tab_count = manager.tabs.len().max(1) as f32;
+            let ws_tabs: Vec<(usize, &Tab)> = manager
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.workspace_id == manager.active_workspace)
+                .collect();
+            let pinned_count = ws_tabs.iter().filter(|(_, t)| t.pinned).count();
+            let unpinned_count = ws_tabs.len().saturating_sub(pinned_count).max(1) as f32;
+            let pinned_w = 40.0;
             let left_brand_w = 34.0;
+            let workspace_pills_w = 132.0;
             let new_tab_space = 38.0;
             let min_drag_space = 44.0;
             let avail_for_tabs = (ui.available_width()
                 - left_brand_w
+                - workspace_pills_w
+                - (pinned_count as f32) * (pinned_w + 2.0)
                 - caption_total_w
                 - new_tab_space
                 - min_drag_space)
                 .max(100.0);
-            let tab_width = ((avail_for_tabs - (tab_count - 1.0) * 2.0) / tab_count)
+            let tab_width = ((avail_for_tabs - (unpinned_count - 1.0) * 2.0) / unpinned_count)
                 .clamp(84.0, 224.0);
 
             ui.horizontal(|ui| {
@@ -897,14 +933,126 @@ fn render_tab_strip(
                 }
                 ui.add_space(4.0);
 
+                // Compact Workspace Switcher Pills (Personal / Work / Dev)
+                for (ws_idx, (ws_name, rgb)) in WORKSPACES.iter().enumerate() {
+                    let is_ws = ws_idx == manager.active_workspace;
+                    let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let w = if is_ws { 66.0 } else { 24.0 };
+                    let (ws_slot, ws_resp) =
+                        ui.allocate_exact_size(Vec2::new(w, strip_height), Sense::click());
+                    let pill_r = Rect::from_center_size(
+                        Pos2::new(
+                            ws_slot.center().x,
+                            ws_slot.min.y + tab_top_pad + tab_height * 0.5,
+                        ),
+                        Vec2::new(w - 2.0, 22.0),
+                    );
+                    let pill_bg = if is_ws {
+                        BG_TOOLBAR
+                    } else if ws_resp.hovered() {
+                        BG_BUTTON_HOVER
+                    } else {
+                        Color32::from_rgb(20, 23, 32)
+                    };
+                    ui.painter()
+                        .rect_filled(pill_r, CornerRadius::same(11), pill_bg);
+                    if is_ws {
+                        ui.painter().rect_stroke(
+                            pill_r,
+                            CornerRadius::same(11),
+                            Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().circle_filled(
+                            Pos2::new(pill_r.min.x + 10.0, pill_r.center().y),
+                            3.5,
+                            accent,
+                        );
+                        ui.painter().text(
+                            Pos2::new(pill_r.min.x + 18.0, pill_r.center().y),
+                            Align2::LEFT_CENTER,
+                            *ws_name,
+                            FontId::proportional(11.0),
+                            TEXT_PRIMARY,
+                        );
+                    } else {
+                        ui.painter().circle_filled(pill_r.center(), 4.0, accent);
+                    }
+                    if ws_resp
+                        .on_hover_text(format!("{ws_name} Workspace (Ctrl+Alt+{})", ws_idx + 1))
+                        .clicked()
+                    {
+                        actions.push(UiAction::SwitchWorkspace(ws_idx));
+                    }
+                }
+                ui.add_space(6.0);
+
                 let active_index = manager.active_index;
                 let split_id = manager.split_tab_id;
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
 
-                for (idx, tab) in manager.tabs.iter().enumerate() {
+                for (pos, &(idx, tab)) in ws_tabs.iter().enumerate() {
                     let is_active = idx == active_index;
                     let is_split = split_id == Some(tab.id) && !is_active;
-                    let next_is_active = idx + 1 == active_index;
+                    let next_is_active = ws_tabs
+                        .get(pos + 1)
+                        .is_some_and(|(next_idx, _)| *next_idx == active_index);
+
+                    if tab.pinned {
+                        let (slot_rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(pinned_w, strip_height),
+                            Sense::click(),
+                        );
+                        let rect = Rect::from_min_max(
+                            Pos2::new(slot_rect.min.x, slot_rect.min.y + tab_top_pad),
+                            slot_rect.max,
+                        );
+                        let painter = ui.painter();
+                        if is_active {
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 },
+                                BG_TOOLBAR,
+                            );
+                        } else if resp.hovered() {
+                            let hr = Rect::from_min_max(
+                                Pos2::new(rect.min.x, rect.min.y + 2.0),
+                                Pos2::new(rect.max.x, rect.max.y - 3.0),
+                            );
+                            painter.rect_filled(hr, CornerRadius::same(8), BG_TAB_HOVER);
+                        }
+                        let icon_c = rect.center();
+                        if tab.is_loading {
+                            draw_spinner(painter, icon_c, 6.0, time, ACCENT_BLUE);
+                        } else if let Some(&tex_id) = favicon_ids.get(&tab.id) {
+                            painter.image(
+                                tex_id,
+                                Rect::from_center_size(icon_c, Vec2::splat(16.0)),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            draw_site_badge(painter, icon_c, &tab.url, is_active);
+                        }
+                        // Tiny blue pin indicator dot at top-right
+                        painter.circle_filled(
+                            Pos2::new(rect.max.x - 6.0, rect.min.y + 6.0),
+                            2.2,
+                            ACCENT_BLUE,
+                        );
+                        let resp = resp.on_hover_text(format!(
+                            "{} (Pinned — Right-click to unpin)",
+                            tab.title
+                        ));
+                        if resp.clicked() {
+                            actions.push(UiAction::SwitchTab(idx));
+                        } else if resp.secondary_clicked() {
+                            actions.push(UiAction::TogglePinTab(idx));
+                        } else if resp.middle_clicked() {
+                            actions.push(UiAction::CloseTab(idx));
+                        }
+                        continue;
+                    }
 
                     let (slot_rect, resp) = ui.allocate_exact_size(
                         Vec2::new(tab_width, strip_height),
@@ -1060,6 +1208,8 @@ fn render_tab_strip(
                         } else {
                             actions.push(UiAction::SwitchTab(idx));
                         }
+                    } else if resp.secondary_clicked() {
+                        actions.push(UiAction::TogglePinTab(idx));
                     } else if resp.middle_clicked() {
                         actions.push(UiAction::CloseTab(idx));
                     }
@@ -1168,6 +1318,54 @@ fn render_vertical_sidebar(
 
                 ui.add_space(6.0);
 
+                // Workspace Switcher Bar (Personal / Work / Dev)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let pill_w = (ui.available_width() - 8.0) / (WORKSPACES.len() as f32);
+                    for (ws_idx, (ws_name, rgb)) in WORKSPACES.iter().enumerate() {
+                        let is_ws = ws_idx == manager.active_workspace;
+                        let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::click());
+                        let bg = if is_ws {
+                            BG_BUTTON_HOVER
+                        } else if resp.hovered() {
+                            BG_TAB_HOVER
+                        } else {
+                            BG_OMNIBOX
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(7), bg);
+                        if is_ws {
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0, accent.gamma_multiply(0.7)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        ui.painter().circle_filled(
+                            Pos2::new(r.min.x + 8.0, r.center().y),
+                            3.0,
+                            accent,
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.min.x + 15.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            *ws_name,
+                            FontId::proportional(10.5),
+                            if is_ws { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        );
+                        if resp
+                            .on_hover_text(format!("{ws_name} Workspace (Ctrl+Alt+{})", ws_idx + 1))
+                            .clicked()
+                        {
+                            actions.push(UiAction::SwitchWorkspace(ws_idx));
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
                 // "+ New Tab" full-width pill button
                 let (new_rect, new_resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
@@ -1209,6 +1407,9 @@ fn render_vertical_sidebar(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         for (idx, tab) in manager.tabs.iter().enumerate() {
+                            if tab.workspace_id != manager.active_workspace {
+                                continue;
+                            }
                             let is_active = idx == active_index;
                             let is_split = split_id == Some(tab.id) && !is_active;
                             let (rect, resp) = ui.allocate_exact_size(
@@ -1290,6 +1491,14 @@ fn render_vertical_sidebar(
                                 );
                             }
 
+                            if tab.pinned {
+                                painter.circle_filled(
+                                    Pos2::new(rect.min.x + 5.0, rect.min.y + 6.0),
+                                    2.5,
+                                    ACCENT_BLUE,
+                                );
+                            }
+
                             if resp.clicked() {
                                 if ui.input(|i| {
                                     i.pointer
@@ -1300,6 +1509,8 @@ fn render_vertical_sidebar(
                                 } else {
                                     actions.push(UiAction::SwitchTab(idx));
                                 }
+                            } else if resp.secondary_clicked() {
+                                actions.push(UiAction::TogglePinTab(idx));
                             } else if resp.middle_clicked() {
                                 actions.push(UiAction::CloseTab(idx));
                             }
@@ -2534,11 +2745,58 @@ fn render_settings_drawer(
                         }
                         if settings_toggle_row(
                             ui,
+                            "Dark Reader (Force Dark)",
+                            manager.settings.dark_reader_enabled,
+                        ) {
+                            actions.push(UiAction::ToggleDarkReader);
+                        }
+                        if settings_toggle_row(
+                            ui,
                             "Auto-Check for Updates",
                             manager.settings.auto_check_updates,
                         ) {
                             actions.push(UiAction::ToggleAutoCheckUpdates);
                         }
+
+                        // Quick Power-User Actions
+                        ui.horizontal(|ui| {
+                            let half_w = (ui.available_width() - 6.0) * 0.5;
+                            let (p_r, p_resp) =
+                                ui.allocate_exact_size(Vec2::new(half_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                p_r,
+                                CornerRadius::same(7),
+                                if p_resp.hovered() { BG_BUTTON_HOVER } else { BG_OMNIBOX },
+                            );
+                            ui.painter().text(
+                                p_r.center(),
+                                Align2::CENTER_CENTER,
+                                "Palette (Ctrl+K)",
+                                FontId::proportional(11.0),
+                                TEXT_PRIMARY,
+                            );
+                            if p_resp.clicked() {
+                                actions.push(UiAction::ToggleCommandPalette);
+                            }
+
+                            let (s_r, s_resp) =
+                                ui.allocate_exact_size(Vec2::new(half_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                s_r,
+                                CornerRadius::same(7),
+                                if s_resp.hovered() { BG_BUTTON_HOVER } else { BG_OMNIBOX },
+                            );
+                            ui.painter().text(
+                                s_r.center(),
+                                Align2::CENTER_CENTER,
+                                "Screenshot",
+                                FontId::proportional(11.0),
+                                TEXT_PRIMARY,
+                            );
+                            if s_resp.on_hover_text("Save viewport PNG (Ctrl+Shift+S)").clicked() {
+                                actions.push(UiAction::CaptureScreenshot);
+                            }
+                        });
 
                         menu_divider(ui);
 
@@ -3372,4 +3630,340 @@ fn truncate_title(title: &str, max_chars: usize) -> String {
     } else {
         collected
     }
+}
+
+// ---------------------------------------------------------------------------
+// Command Palette (`Ctrl+K`) & Toast Notification
+// ---------------------------------------------------------------------------
+
+struct PaletteEntry {
+    badge: String,
+    badge_color: Color32,
+    title: String,
+    subtitle: String,
+    shortcut: String,
+    action: UiAction,
+}
+
+fn render_command_palette(
+    ui: &mut egui::Ui,
+    manager: &mut BrowserManager,
+    viewport_rect: Rect,
+    actions: &mut Vec<UiAction>,
+) {
+    let palette_w = 540.0_f32.min(viewport_rect.width() - 32.0).max(280.0);
+    let anchor = Pos2::new(
+        viewport_rect.center().x - palette_w * 0.5,
+        viewport_rect.min.y + 44.0,
+    );
+
+    let q = manager.command_palette_query.trim().to_ascii_lowercase();
+    let matches_q = |haystack: &str| q.is_empty() || haystack.to_ascii_lowercase().contains(&q);
+
+    let mut entries: Vec<PaletteEntry> = Vec::new();
+
+    // 1. Open Tabs (across all workspaces)
+    for (idx, tab) in manager.tabs.iter().enumerate() {
+        let ws_name = WORKSPACES
+            .get(tab.workspace_id)
+            .map(|(n, _)| *n)
+            .unwrap_or("Tab");
+        let hay = format!("{} {} {}", tab.title, tab.url, ws_name);
+        if matches_q(&hay) {
+            let rgb = WORKSPACES
+                .get(tab.workspace_id)
+                .map(|(_, c)| *c)
+                .unwrap_or([86, 152, 255]);
+            entries.push(PaletteEntry {
+                badge: ws_name.to_string(),
+                badge_color: Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                title: tab.title.clone(),
+                subtitle: tab.url.clone(),
+                shortcut: if idx == manager.active_index {
+                    "Active".to_string()
+                } else {
+                    "Tab".to_string()
+                },
+                action: UiAction::SwitchTab(idx),
+            });
+        }
+    }
+
+    // 2. Built-in NeoWeb Commands
+    let commands: Vec<(&str, &str, &str, UiAction)> = vec![
+        ("New Tab", "Open a fresh NeoWeb tab", "Ctrl+T", UiAction::NewTab),
+        ("Toggle Split View", "Browse two tabs side-by-side", "Ctrl+\\", UiAction::ToggleSplitView),
+        ("Toggle Vertical Sidebar", "Switch between top tabs and Arc sidebar", "Ctrl+B", UiAction::ToggleVerticalTabs),
+        (
+            if manager.settings.dark_reader_enabled { "Disable Dark Reader" } else { "Enable Dark Reader" },
+            "Force dark theme on bright websites",
+            "Ctrl+Shift+D",
+            UiAction::ToggleDarkReader,
+        ),
+        (
+            if manager.active_tab().is_some_and(|t| t.pinned) { "Unpin Current Tab" } else { "Pin Current Tab" },
+            "Pin active tab as a compact icon",
+            "Right-click",
+            UiAction::TogglePinTab(manager.active_index),
+        ),
+        ("Capture Screenshot", "Save active viewport PNG to Pictures/NeoWeb", "Ctrl+Shift+S", UiAction::CaptureScreenshot),
+        ("Toggle Ad & Tracker Shield", "Block ads and trackers", "", UiAction::ToggleAdblock),
+        ("Switch to Personal Workspace", "Open Personal tabs", "Ctrl+Alt+1", UiAction::SwitchWorkspace(0)),
+        ("Switch to Work Workspace", "Open Work tabs", "Ctrl+Alt+2", UiAction::SwitchWorkspace(1)),
+        ("Switch to Dev Workspace", "Open Dev tabs", "Ctrl+Alt+3", UiAction::SwitchWorkspace(2)),
+        ("Toggle History", "Search visited pages", "Ctrl+H", UiAction::ToggleHistory),
+        ("Toggle Settings", "Open NeoWeb Settings drawer", "Ctrl+,", UiAction::ToggleSettings),
+        ("Check for Updates", "Check neoweb.neow.pro for newer version", "", UiAction::CheckForUpdates),
+        ("Open DevTools", "Inspect current page", "F12", UiAction::OpenDevTools),
+    ];
+
+    for (title, sub, sc, act) in commands {
+        if matches_q(&format!("{title} {sub}")) {
+            entries.push(PaletteEntry {
+                badge: "Cmd".to_string(),
+                badge_color: ACCENT_BLUE,
+                title: title.to_string(),
+                subtitle: sub.to_string(),
+                shortcut: sc.to_string(),
+                action: act,
+            });
+        }
+    }
+
+    // 3. Bookmarks (when searching)
+    if !q.is_empty() {
+        for bm in &manager.bookmarks {
+            if matches_q(&format!("{} {}", bm.title, bm.url)) {
+                entries.push(PaletteEntry {
+                    badge: "Bookmark".to_string(),
+                    badge_color: STAR_GOLD,
+                    title: bm.title.clone(),
+                    subtitle: bm.url.clone(),
+                    shortcut: String::new(),
+                    action: UiAction::Navigate(bm.url.clone()),
+                });
+            }
+        }
+        // 4. Recent History
+        for h in manager.history.iter().rev().take(30) {
+            if matches_q(&format!("{} {}", h.title, h.url)) {
+                entries.push(PaletteEntry {
+                    badge: "History".to_string(),
+                    badge_color: TEXT_SECONDARY,
+                    title: h.title.clone(),
+                    subtitle: h.url.clone(),
+                    shortcut: String::new(),
+                    action: UiAction::Navigate(h.url.clone()),
+                });
+            }
+        }
+    }
+
+    entries.truncate(10);
+    if entries.is_empty() {
+        manager.command_palette_selected = 0;
+    } else if manager.command_palette_selected >= entries.len() {
+        manager.command_palette_selected = entries.len() - 1;
+    }
+
+    // Keyboard navigation inside Command Palette
+    let (up, down, enter) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::ArrowDown),
+            i.key_pressed(egui::Key::Enter),
+        )
+    });
+    if up && !entries.is_empty() {
+        manager.command_palette_selected = if manager.command_palette_selected == 0 {
+            entries.len() - 1
+        } else {
+            manager.command_palette_selected - 1
+        };
+    }
+    if down && !entries.is_empty() {
+        manager.command_palette_selected = (manager.command_palette_selected + 1) % entries.len();
+    }
+    if enter && let Some(entry) = entries.get(manager.command_palette_selected) {
+        actions.push(entry.action.clone());
+        manager.close_command_palette();
+        actions.push(UiAction::FocusViewport);
+        return;
+    }
+
+    egui::Area::new(egui::Id::unique("command_palette_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(BG_POPUP)
+                .stroke(Stroke::new(1.0, ACCENT_BLUE_DIM))
+                .corner_radius(CornerRadius::same(14))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_black_alpha(200),
+                })
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(palette_w - 24.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        // Search input
+                        egui::Frame::new()
+                            .fill(BG_OMNIBOX)
+                            .stroke(Stroke::new(1.0, BORDER_OMNIBOX))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                let edit = egui::TextEdit::singleline(&mut manager.command_palette_query)
+                                    .id(palette_input_id())
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(ui.available_width())
+                                    .font(FontId::proportional(14.0))
+                                    .hint_text("Search tabs, bookmarks, history, or run a command...");
+                                let resp = ui.add(edit);
+                                if manager.focus_palette_requested {
+                                    resp.request_focus();
+                                    manager.focus_palette_requested = false;
+                                }
+                                manager.palette_focused = resp.has_focus();
+                            });
+
+                        if entries.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("No matching tabs or commands.")
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (i, entry) in entries.iter().enumerate() {
+                                let selected = i == manager.command_palette_selected;
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 36.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    manager.command_palette_selected = i;
+                                }
+                                if selected || resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(8),
+                                        BG_BUTTON_HOVER,
+                                    );
+                                }
+                                // Category badge pill
+                                let badge_r = Rect::from_min_size(
+                                    Pos2::new(r.min.x + 8.0, r.center().y - 9.0),
+                                    Vec2::new(62.0, 18.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    entry.badge_color.gamma_multiply(0.22),
+                                );
+                                ui.painter().text(
+                                    badge_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    &entry.badge,
+                                    FontId::proportional(10.0),
+                                    entry.badge_color,
+                                );
+                                // Title + subtitle
+                                ui.painter().text(
+                                    Pos2::new(badge_r.max.x + 10.0, r.min.y + 11.5),
+                                    Align2::LEFT_CENTER,
+                                    truncate_title(&entry.title, 44),
+                                    FontId::proportional(12.5),
+                                    TEXT_PRIMARY,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(badge_r.max.x + 10.0, r.min.y + 25.5),
+                                    Align2::LEFT_CENTER,
+                                    truncate_title(&entry.subtitle, 54),
+                                    FontId::proportional(10.5),
+                                    TEXT_MUTED,
+                                );
+                                if !entry.shortcut.is_empty() {
+                                    ui.painter().text(
+                                        Pos2::new(r.max.x - 10.0, r.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        &entry.shortcut,
+                                        FontId::proportional(10.5),
+                                        TEXT_SECONDARY,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    actions.push(entry.action.clone());
+                                    manager.close_command_palette();
+                                    actions.push(UiAction::FocusViewport);
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+fn render_toast(
+    ui: &mut egui::Ui,
+    message: &str,
+    reveal_path: Option<&str>,
+    viewport_rect: Rect,
+    actions: &mut Vec<UiAction>,
+) {
+    let toast_w = if reveal_path.is_some() { 340.0 } else { 250.0 };
+    let anchor = Pos2::new(
+        (viewport_rect.max.x - toast_w - 18.0).max(viewport_rect.min.x + 10.0),
+        (viewport_rect.max.y - 56.0).max(viewport_rect.min.y + 10.0),
+    );
+
+    egui::Area::new(egui::Id::unique("neoweb_toast"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(BG_POPUP)
+                .stroke(Stroke::new(1.0, ACCENT_BLUE_DIM))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(180),
+                })
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        if let Some(path) = reveal_path {
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Open")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(ACCENT_BLUE),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::RevealDownload(path.to_string()));
+                                actions.push(UiAction::DismissToast);
+                            }
+                        }
+                    });
+                });
+        });
 }

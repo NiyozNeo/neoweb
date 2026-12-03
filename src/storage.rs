@@ -17,6 +17,12 @@ pub struct SavedSession {
     pub active_index: usize,
     #[serde(default = "default_true")]
     pub adblock_enabled: bool,
+    #[serde(default)]
+    pub tab_pinned: Vec<bool>,
+    #[serde(default)]
+    pub tab_workspaces: Vec<usize>,
+    #[serde(default)]
+    pub active_workspace: usize,
 }
 
 /// Supported search engines for the omnibox and New Tab page.
@@ -73,6 +79,8 @@ pub struct AppSettings {
     pub adblock_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub dark_reader_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -83,6 +91,7 @@ impl Default for AppSettings {
             vertical_tabs: false,
             adblock_enabled: true,
             auto_check_updates: true,
+            dark_reader_enabled: false,
         }
     }
 }
@@ -232,16 +241,39 @@ pub fn load_session() -> Option<SavedSession> {
     Some(session)
 }
 
-pub fn save_session(tabs: &[String], active_index: usize, adblock_enabled: bool) {
+pub fn save_session(
+    tabs: &[String],
+    active_index: usize,
+    adblock_enabled: bool,
+    tab_pinned: &[bool],
+    tab_workspaces: &[usize],
+    active_workspace: usize,
+) {
     let path = app_data_dir().join("session.json");
     let session = SavedSession {
         tabs: tabs.to_vec(),
         active_index,
         adblock_enabled,
+        tab_pinned: tab_pinned.to_vec(),
+        tab_workspaces: tab_workspaces.to_vec(),
+        active_workspace,
     };
     if let Ok(json) = serde_json::to_string_pretty(&session) {
         let _ = std::fs::write(path, json);
     }
+}
+
+/// Returns the NeoWeb screenshots directory (`%USERPROFILE%\Pictures\NeoWeb`).
+pub fn screenshots_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let dir = PathBuf::from(profile).join("Pictures").join("NeoWeb");
+        if dir.is_dir() || std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let fallback = app_data_dir().join("screenshots");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
 }
 
 // ---------------------------------------------------------------------------

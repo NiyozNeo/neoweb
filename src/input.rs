@@ -22,6 +22,10 @@ pub enum ShortcutAction {
     ToggleSidebar,
     ToggleSplitView,
     ToggleMute,
+    ToggleCommandPalette,
+    ToggleDarkReader,
+    CaptureScreenshot,
+    SwitchWorkspace(usize),
     DismissOverlay,
     Reload,
     ZoomIn,
@@ -249,6 +253,17 @@ impl InputBridge {
             return Some(ShortcutAction::DismissOverlay);
         }
 
+        if self.modifiers.control_key() && self.modifiers.alt_key() && !self.modifiers.shift_key() {
+            if let Key::Character(s) = &event.logical_key {
+                match s.as_str() {
+                    "1" => return Some(ShortcutAction::SwitchWorkspace(0)),
+                    "2" => return Some(ShortcutAction::SwitchWorkspace(1)),
+                    "3" => return Some(ShortcutAction::SwitchWorkspace(2)),
+                    _ => {}
+                }
+            }
+        }
+
         if self.modifiers.control_key() && !self.modifiers.alt_key() {
             let shift = self.modifiers.shift_key();
             if event.logical_key == Key::Named(NamedKey::Tab) {
@@ -268,6 +283,9 @@ impl InputBridge {
                             ShortcutAction::NewTab
                         });
                     }
+                    "k" => return Some(ShortcutAction::ToggleCommandPalette),
+                    "d" if shift => return Some(ShortcutAction::ToggleDarkReader),
+                    "s" if shift => return Some(ShortcutAction::CaptureScreenshot),
                     "w" => return Some(ShortcutAction::CloseTab),
                     "l" => return Some(ShortcutAction::FocusUrlBar),
                     "f" => return Some(ShortcutAction::FindInPage),

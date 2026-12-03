@@ -153,8 +153,29 @@ impl BrowserApp {
             ShortcutAction::ToggleMute => {
                 self.manager.toggle_mute_active();
             }
+            ShortcutAction::ToggleCommandPalette => {
+                if self.manager.command_palette_open {
+                    self.manager.close_command_palette();
+                    self.manager.viewport_focused = true;
+                } else {
+                    self.manager.open_command_palette();
+                }
+            }
+            ShortcutAction::ToggleDarkReader => {
+                self.manager.toggle_dark_reader();
+            }
+            ShortcutAction::CaptureScreenshot => {
+                self.manager.capture_screenshot();
+            }
+            ShortcutAction::SwitchWorkspace(ws) => {
+                self.manager.switch_workspace(ws, (vp_w, vp_h), scale);
+                self.manager.viewport_focused = true;
+            }
             ShortcutAction::DismissOverlay => {
-                if self.manager.context_menu.is_some() {
+                if self.manager.command_palette_open {
+                    self.manager.close_command_palette();
+                    self.manager.viewport_focused = true;
+                } else if self.manager.context_menu.is_some() {
                     self.manager.context_menu = None;
                 } else if self.manager.find_open {
                     self.manager.close_find();
@@ -278,6 +299,30 @@ impl BrowserApp {
                 }
                 UiAction::ToggleAutoCheckUpdates => {
                     self.manager.toggle_auto_check_updates();
+                }
+                UiAction::SwitchWorkspace(ws) => {
+                    self.manager.switch_workspace(ws, (vp_w, vp_h), scale);
+                    self.manager.viewport_focused = true;
+                }
+                UiAction::TogglePinTab(idx) => {
+                    self.manager.toggle_pin_tab(idx);
+                }
+                UiAction::ToggleDarkReader => {
+                    self.manager.toggle_dark_reader();
+                }
+                UiAction::ToggleCommandPalette => {
+                    if self.manager.command_palette_open {
+                        self.manager.close_command_palette();
+                        self.manager.viewport_focused = true;
+                    } else {
+                        self.manager.open_command_palette();
+                    }
+                }
+                UiAction::CaptureScreenshot => {
+                    self.manager.capture_screenshot();
+                }
+                UiAction::DismissToast => {
+                    self.manager.toast = None;
                 }
                 UiAction::ZoomReset => self.manager.zoom_reset(),
                 UiAction::Navigate(url) => self.manager.navigate_active(&url),
@@ -546,6 +591,7 @@ impl ApplicationHandler for BrowserApp {
                 if self.manager.viewport_focused
                     && !self.manager.url_bar_focused
                     && !self.manager.find_bar_focused
+                    && !self.manager.palette_focused
                     && let Some(host) = self.manager.active_host()
                 {
                     self.input.handle_key_event(key_event, &host);

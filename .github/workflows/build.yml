@@ -1,0 +1,33 @@
+name: Build NeoWeb (Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Build NeoWeb release binary
+        run: cargo build --release --bin NeoWeb
+
+      - name: Run unit tests
+        run: cargo test --release --bin NeoWeb
+
+      - name: Upload NeoWeb binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeoWeb-windows-x64
+          path: target/release/NeoWeb.exe
