@@ -570,7 +570,14 @@ impl ApplicationHandler for BrowserApp {
                         }
                         self.manager.url_bar_focused = false;
                         self.manager.find_bar_focused = false;
+                        self.manager.history_open = false;
+                        self.manager.settings_open = false;
+                        self.manager.context_menu = None;
+                        if self.manager.command_palette_open {
+                            self.manager.close_command_palette();
+                        }
                         self.manager.viewport_focused = true;
+                        self.needs_redraw = true;
                     } else {
                         self.manager.viewport_focused = false;
                         if let Some(host) = host.as_ref() {

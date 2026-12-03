@@ -182,6 +182,10 @@ pub enum BrowserEvent {
         tab_id: TabId,
         menu: ContextMenuState,
     },
+    StatusMessage {
+        tab_id: TabId,
+        text: String,
+    },
     AdBlocked,
 }
 
@@ -252,6 +256,7 @@ pub struct BrowserManager {
     pub focus_palette_requested: bool,
     pub palette_focused: bool,
     pub toast: Option<(String, Option<String>, Instant)>,
+    pub status_message: String,
     pub history_open: bool,
     pub history_filter: String,
     pub settings_open: bool,
@@ -307,6 +312,7 @@ impl BrowserManager {
             focus_palette_requested: false,
             palette_focused: false,
             toast: None,
+            status_message: String::new(),
             history_open: false,
             history_filter: String::new(),
             settings_open: false,
@@ -1387,6 +1393,14 @@ impl BrowserManager {
                 BrowserEvent::ShowContextMenu { tab_id, menu } => {
                     if self.active_tab().is_some_and(|t| t.id == tab_id) {
                         self.context_menu = Some(menu);
+                        result.needs_redraw = true;
+                    }
+                }
+                BrowserEvent::StatusMessage { tab_id, text } => {
+                    let is_visible = self.active_tab().is_some_and(|t| t.id == tab_id)
+                        || self.split_tab_id == Some(tab_id);
+                    if is_visible && self.status_message != text {
+                        self.status_message = text;
                         result.needs_redraw = true;
                     }
                 }

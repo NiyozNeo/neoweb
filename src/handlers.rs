@@ -233,6 +233,14 @@ wrap_display_handler! {
             });
             1
         }
+
+        fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
+            let text = value.map(|s| s.to_string()).unwrap_or_default();
+            let _ = self.event_tx.send(BrowserEvent::StatusMessage {
+                tab_id: self.tab_id,
+                text,
+            });
+        }
     }
 }
 

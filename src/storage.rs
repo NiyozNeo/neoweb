@@ -411,23 +411,27 @@ const NEWTAB_HTML: &str = r##"<!DOCTYPE html>
   }
   .clock-row {
     display: flex;
-    align-items: baseline;
-    gap: 12px;
-    margin-bottom: 28px;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 26px;
   }
   .clock {
-    font-size: 16px;
-    font-weight: 600;
+    font-size: 38px;
+    font-weight: 300;
+    letter-spacing: -1px;
+    font-variant-numeric: tabular-nums;
     color: var(--text);
+    line-height: 1.1;
   }
   .date {
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--muted);
   }
   .search-wrap {
     width: 100%;
-    max-width: 600px;
-    margin-bottom: 36px;
+    max-width: 580px;
+    margin-bottom: 32px;
   }
   .search-box {
     display: flex;
@@ -435,21 +439,22 @@ const NEWTAB_HTML: &str = r##"<!DOCTYPE html>
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 26px;
-    padding: 6px 8px 6px 20px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+    padding: 5px 7px 5px 20px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
     transition: border-color 0.15s, box-shadow 0.15s;
   }
   .search-box:focus-within {
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(86, 152, 255, 0.18), 0 12px 32px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 0 0 2px rgba(86, 152, 255, 0.14), 0 10px 28px rgba(0, 0, 0, 0.38);
   }
   .search-box input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     outline: none;
     color: var(--text);
-    font-size: 15px;
+    font-size: 14.5px;
     padding: 8px 0;
   }
   .search-box input::placeholder { color: var(--muted); }
@@ -458,19 +463,19 @@ const NEWTAB_HTML: &str = r##"<!DOCTYPE html>
     color: #0b101b;
     border: none;
     border-radius: 20px;
-    padding: 9px 20px;
-    font-size: 13.5px;
-    font-weight: 700;
+    padding: 8px 18px;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
     transition: opacity 0.15s;
   }
   .search-box button:hover { opacity: 0.9; }
   .grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(150px, 188px));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
     width: 100%;
-    max-width: 600px;
+    max-width: 580px;
   }
   .card {
     display: flex;
@@ -545,7 +550,7 @@ const NEWTAB_HTML: &str = r##"<!DOCTYPE html>
   </div>
   <form class="search-wrap" id="searchForm">
     <div class="search-box">
-      <input id="q" type="text" placeholder="Search with __SEARCH_NAME__ or enter a URL..." autofocus />
+      <input id="q" type="text" placeholder="Search with __SEARCH_NAME__ or enter a URL..." />
       <button type="submit">Search</button>
     </div>
   </form>
@@ -576,11 +581,11 @@ const NEWTAB_HTML: &str = r##"<!DOCTYPE html>
     </a>
   </div>
   <div class="hints">
-    <span><kbd>Ctrl+T</kbd> New Tab</span>
+    <span><kbd>Ctrl+K</kbd> Palette</span>
     <span><kbd>Ctrl+\</kbd> Split View</span>
     <span><kbd>Ctrl+B</kbd> Sidebar</span>
-    <span><kbd>Ctrl+H</kbd> History</span>
-    <span><kbd>Ctrl+F</kbd> Find</span>
+    <span><kbd>Ctrl+Shift+D</kbd> Dark Reader</span>
+    <span><kbd>Ctrl+Shift+S</kbd> Screenshot</span>
     <span><kbd>Ctrl+,</kbd> Settings</span>
   </div>
 <script>

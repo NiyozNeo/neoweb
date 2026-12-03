@@ -579,7 +579,21 @@ impl Renderer {
                             Pos2::new(div_rect.center().x, div_rect.min.y),
                             Pos2::new(div_rect.center().x, div_rect.max.y),
                         ],
-                        Stroke::new(2.0, div_color),
+                        Stroke::new(1.0, div_color),
+                    );
+                    // Centered pill grip handle so Split View divider feels tactile & draggable
+                    let grip_r = Rect::from_center_size(
+                        div_rect.center(),
+                        Vec2::new(3.0, if div_resp.hovered() || div_resp.dragged() { 44.0 } else { 28.0 }),
+                    );
+                    ui.painter().rect_filled(
+                        grip_r,
+                        CornerRadius::same(2),
+                        if div_resp.hovered() || div_resp.dragged() {
+                            ACCENT_BLUE
+                        } else {
+                            TEXT_MUTED
+                        },
                     );
                     if div_resp.hovered() || div_resp.dragged() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -615,40 +629,51 @@ impl Renderer {
                 });
             });
 
+            let full_content_rect = if let Some(sr) = split_viewport_rect {
+                viewport_rect.union(sr)
+            } else {
+                viewport_rect
+            };
+
             // Omnibox Autocomplete Dropdown
             if !manager.is_fullscreen && manager.url_bar_focused && omnibox_rect.is_positive() {
                 render_autocomplete_dropdown(ui, manager, omnibox_rect, &mut actions);
             }
 
             // Floating Find-in-Page Overlay (`Ctrl+F`)
-            if manager.find_open && viewport_rect.is_positive() {
-                render_find_overlay(ui, manager, viewport_rect, &mut actions);
+            if manager.find_open && full_content_rect.is_positive() {
+                render_find_overlay(ui, manager, full_content_rect, &mut actions);
             } else {
                 manager.find_bar_focused = false;
             }
 
             // History Drawer (`Ctrl+H`)
-            if manager.history_open && viewport_rect.is_positive() {
-                render_history_drawer(ui, manager, viewport_rect, &mut actions);
+            if manager.history_open && full_content_rect.is_positive() {
+                render_history_drawer(ui, manager, full_content_rect, &mut actions);
             }
 
             // Settings Drawer (`Ctrl+,`)
-            if manager.settings_open && viewport_rect.is_positive() {
-                render_settings_drawer(ui, manager, viewport_rect, &mut actions);
+            if manager.settings_open && full_content_rect.is_positive() {
+                render_settings_drawer(ui, manager, full_content_rect, &mut actions);
             }
 
             // Command Palette (`Ctrl+K`)
-            if manager.command_palette_open && viewport_rect.is_positive() {
-                render_command_palette(ui, manager, viewport_rect, &mut actions);
+            if manager.command_palette_open && full_content_rect.is_positive() {
+                render_command_palette(ui, manager, full_content_rect, &mut actions);
             } else {
                 manager.palette_focused = false;
             }
 
+            // Bottom-Left Link-Hover URL Preview Bubble
+            if !manager.status_message.is_empty() && full_content_rect.is_positive() {
+                render_status_bubble(ui, &manager.status_message, full_content_rect);
+            }
+
             // Bottom-Right Toast Notification (Screenshot saved, Dark Reader, etc.)
             if let Some((msg, path, _)) = manager.toast.clone()
-                && viewport_rect.is_positive()
+                && full_content_rect.is_positive()
             {
-                render_toast(ui, &msg, path.as_deref(), viewport_rect, &mut actions);
+                render_toast(ui, &msg, path.as_deref(), full_content_rect, &mut actions);
             }
 
             // Custom Dark Right-Click Context Menu
@@ -816,6 +841,19 @@ impl Renderer {
 // ---------------------------------------------------------------------------
 
 fn apply_browser_theme(ctx: &egui::Context) {
+    // Load native Windows Segoe UI so tabs, omnibox, and drawers match Windows 11 typography.
+    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert(
+            "segoe_ui".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "segoe_ui".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+
     let mut style = (*ctx.global_style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG_TOOLBAR;
@@ -1044,7 +1082,7 @@ fn render_tab_strip(
                             "{} (Pinned — Right-click to unpin)",
                             tab.title
                         ));
-                        if resp.clicked() {
+                            if resp.clicked() {
                             actions.push(UiAction::SwitchTab(idx));
                         } else if resp.secondary_clicked() {
                             actions.push(UiAction::TogglePinTab(idx));
@@ -1087,12 +1125,36 @@ fn render_tab_strip(
                     let painter = ui.painter();
                     if is_active {
                         let radius = CornerRadius {
-                            nw: 9,
-                            ne: 9,
+                            nw: 10,
+                            ne: 10,
                             sw: 0,
                             se: 0,
                         };
                         painter.rect_filled(rect, radius, BG_TOOLBAR);
+                        // Concave bottom-corner flares connecting active tab smoothly into toolbar
+                        let flare = 6.0;
+                        let bl = Pos2::new(rect.min.x, rect.max.y);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                bl,
+                                Pos2::new(bl.x - flare, bl.y),
+                                Pos2::new(bl.x - flare * 0.35, bl.y - flare * 0.2),
+                                Pos2::new(bl.x, bl.y - flare),
+                            ],
+                            BG_TOOLBAR,
+                            Stroke::NONE,
+                        ));
+                        let br = Pos2::new(rect.max.x, rect.max.y);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                br,
+                                Pos2::new(br.x, br.y - flare),
+                                Pos2::new(br.x + flare * 0.35, br.y - flare * 0.2),
+                                Pos2::new(br.x + flare, br.y),
+                            ],
+                            BG_TOOLBAR,
+                            Stroke::NONE,
+                        ));
                         painter.line_segment(
                             [
                                 Pos2::new(rect.min.x + 10.0, rect.min.y + 0.5),
@@ -1198,6 +1260,15 @@ fn render_tab_strip(
                         draw_icon(painter, IconKind::Close, close_center, 4.0, x_color);
                     }
 
+                    if dragging_tab.is_none() {
+                        let tip = if tab.url.is_empty() || tab.url.starts_with("file://") {
+                            tab.title.clone()
+                        } else {
+                            format!("{}\n{}", tab.title, tab.url)
+                        };
+                        resp.clone().on_hover_text(tip);
+                    }
+
                     if resp.clicked() {
                         let click_pos = ui.input(|i| i.pointer.interact_pos());
                         if click_pos.is_some_and(|p| close_rect.contains(p)) {
@@ -1290,23 +1361,35 @@ fn render_vertical_sidebar(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
 
-                // NeoWeb Brand Header
+                // NeoWeb Brand Header (draggable window titlebar area in sidebar mode)
                 ui.horizontal(|ui| {
+                    let drag_w = (ui.available_width() - 28.0).max(80.0);
+                    let (hdr_r, hdr_resp) =
+                        ui.allocate_exact_size(Vec2::new(drag_w, 26.0), Sense::click_and_drag());
                     if let Some(lid) = logo_id {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        let lr = Rect::from_center_size(
+                            Pos2::new(hdr_r.min.x + 11.0, hdr_r.center().y),
+                            Vec2::splat(20.0),
+                        );
                         ui.painter().image(
                             lid,
-                            r,
+                            lr,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
                     }
-                    ui.label(
-                        egui::RichText::new("NeoWeb")
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
+                    ui.painter().text(
+                        Pos2::new(hdr_r.min.x + 28.0, hdr_r.center().y),
+                        Align2::LEFT_CENTER,
+                        "NeoWeb",
+                        FontId::proportional(14.5),
+                        TEXT_PRIMARY,
                     );
+                    if hdr_resp.double_clicked() {
+                        actions.push(UiAction::ToggleMaximizeWindow);
+                    } else if hdr_resp.drag_started_by(egui::PointerButton::Primary) {
+                        actions.push(UiAction::DragWindow);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if small_circle_icon(ui, IconKind::Sidebar, "Switch to Top Tabs (Ctrl+B)")
                             .clicked()
@@ -1723,12 +1806,12 @@ fn render_nav_bar(
                     28.0
                 };
                 let caption_w = if include_window_controls {
-                    46.0 * 3.0 + 18.0
+                    46.0 * 3.0 + 64.0
                 } else {
                     0.0
                 };
-                // Split + Shield + History + DevTools + Settings + optional Update pill
-                let right_toolbar_width = shield_w + 136.0 + caption_w + update_pill_w;
+                // Split + Shield + History + Settings + optional Update pill
+                let right_toolbar_width = shield_w + 104.0 + caption_w + update_pill_w;
                 let omnibox_width = (ui.available_width() - right_toolbar_width).max(160.0);
                 let omnibox_height = 32.0;
                 let is_bookmarked = manager.is_active_bookmarked();
@@ -1791,7 +1874,7 @@ fn render_nav_bar(
                             }
 
                             let zoom_pill_w = if zoom_pct != 100 { 46.0 } else { 0.0 };
-                            let inline_buttons_w = 54.0 + zoom_pill_w;
+                            let inline_buttons_w = 28.0 + zoom_pill_w;
                             let edit_w = (ui.available_width() - inline_buttons_w).max(60.0);
 
                             let hint = format!(
@@ -1859,32 +1942,6 @@ fn render_nav_bar(
                                 if z_resp.on_hover_text("Reset zoom (Ctrl+0)").clicked() {
                                     actions.push(UiAction::ZoomReset);
                                 }
-                            }
-
-                            let (go_rect, go_resp) =
-                                ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                            if go_resp.is_pointer_button_down_on() {
-                                ui.painter()
-                                    .circle_filled(go_rect.center(), 10.5, ACCENT_BLUE_DIM);
-                            } else if go_resp.hovered() {
-                                ui.painter()
-                                    .circle_filled(go_rect.center(), 10.5, BG_BUTTON_HOVER);
-                            }
-                            let go_color = if go_resp.hovered() || has_focus {
-                                ACCENT_BLUE
-                            } else {
-                                TEXT_MUTED
-                            };
-                            draw_icon(
-                                ui.painter(),
-                                IconKind::ArrowRight,
-                                go_rect.center(),
-                                5.0,
-                                go_color,
-                            );
-                            if go_resp.on_hover_text("Navigate (Enter)").clicked() {
-                                actions.push(UiAction::Navigate(manager.url_input.clone()));
-                                actions.push(UiAction::FocusViewport);
                             }
 
                             let (star_rect, star_resp) =
@@ -1976,10 +2033,6 @@ fn render_nav_bar(
                     .clicked()
                 {
                     actions.push(UiAction::ToggleHistory);
-                }
-
-                if icon_button(ui, IconKind::DevTools, true, "DevTools (F12)").clicked() {
-                    actions.push(UiAction::OpenDevTools);
                 }
 
                 if toggle_icon_button(
@@ -2760,9 +2813,9 @@ fn render_settings_drawer(
 
                         // Quick Power-User Actions
                         ui.horizontal(|ui| {
-                            let half_w = (ui.available_width() - 6.0) * 0.5;
+                            let third_w = (ui.available_width() - 8.0) / 3.0;
                             let (p_r, p_resp) =
-                                ui.allocate_exact_size(Vec2::new(half_w, 26.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(third_w, 26.0), Sense::click());
                             ui.painter().rect_filled(
                                 p_r,
                                 CornerRadius::same(7),
@@ -2771,16 +2824,16 @@ fn render_settings_drawer(
                             ui.painter().text(
                                 p_r.center(),
                                 Align2::CENTER_CENTER,
-                                "Palette (Ctrl+K)",
+                                "Palette",
                                 FontId::proportional(11.0),
                                 TEXT_PRIMARY,
                             );
-                            if p_resp.clicked() {
+                            if p_resp.on_hover_text("Command Palette (Ctrl+K)").clicked() {
                                 actions.push(UiAction::ToggleCommandPalette);
                             }
 
                             let (s_r, s_resp) =
-                                ui.allocate_exact_size(Vec2::new(half_w, 26.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(third_w, 26.0), Sense::click());
                             ui.painter().rect_filled(
                                 s_r,
                                 CornerRadius::same(7),
@@ -2795,6 +2848,24 @@ fn render_settings_drawer(
                             );
                             if s_resp.on_hover_text("Save viewport PNG (Ctrl+Shift+S)").clicked() {
                                 actions.push(UiAction::CaptureScreenshot);
+                            }
+
+                            let (d_r, d_resp) =
+                                ui.allocate_exact_size(Vec2::new(third_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                d_r,
+                                CornerRadius::same(7),
+                                if d_resp.hovered() { BG_BUTTON_HOVER } else { BG_OMNIBOX },
+                            );
+                            ui.painter().text(
+                                d_r.center(),
+                                Align2::CENTER_CENTER,
+                                "DevTools",
+                                FontId::proportional(11.0),
+                                TEXT_PRIMARY,
+                            );
+                            if d_resp.on_hover_text("Open DevTools (F12)").clicked() {
+                                actions.push(UiAction::OpenDevTools);
                             }
                         });
 
@@ -3906,6 +3977,32 @@ fn render_command_palette(
                             }
                         }
                     });
+                });
+        });
+}
+
+fn render_status_bubble(ui: &mut egui::Ui, status: &str, content_rect: Rect) {
+    let display = truncate_title(status, 68);
+    let anchor = Pos2::new(
+        content_rect.min.x + 8.0,
+        (content_rect.max.y - 26.0).max(content_rect.min.y + 4.0),
+    );
+    egui::Area::new(egui::Id::unique("neoweb_status_bubble"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(anchor)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(18, 21, 30, 238))
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(display)
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
                 });
         });
 }
